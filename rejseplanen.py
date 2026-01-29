@@ -6,129 +6,173 @@ Uses the Rejseplanen API 2.0 (HAFAS mgate format).
 
 import argparse
 import json
+import re
+import socket
+import ssl
 import sys
 from datetime import datetime
-from urllib.request import urlopen, Request
-from urllib.parse import urlencode
 
-API_URL = "https://rejseplanen.dk/bin/iphone.exe"
-HEADERS = {
-    "Content-Type": "application/json",
-    "User-Agent": "Clawdbot-Rejseplanen/1.0",
-    "Origin": "https://rejseplanen.dk",
-    "Accept": "application/json"
-}
+# API Configuration
+API_HOST = "rejseplanen.dk"
+API_IP = "13.248.198.42"  # Fallback IP if DNS fails
+API_PATH = "/bin/iphone.exe"
+
+AUTH = {"type": "AID", "aid": "j1sa92pcj72ksh0-web"}
+CLIENT = {"id": "DK", "type": "WEB", "name": "rejseplanwebapp", "l": "vs_webapp", "v": "1.0.5"}
+
 
 def api_request(method: str, req: dict) -> dict:
-    """Make a request to the Rejseplanen HAFAS API."""
-    payload = {
-        "svcReqL": [{
-            "meth": method,
-            "req": req
-        }],
-        "client": {"type": "WEB", "id": "REJSEPLANEN", "v": "10000", "name": "webapp"},
+    """Make a request to the Rejseplanen HAFAS API using raw sockets."""
+    payload = json.dumps({
+        "svcReqL": [{"meth": method, "req": req}],
+        "client": CLIENT,
         "ver": "1.57",
         "lang": "dan",
-        "auth": {"type": "AID", "aid": "irj4CERnavj9fBHH"}
-    }
+        "auth": AUTH
+    })
     
-    data = json.dumps(payload).encode("utf-8")
-    request = Request(API_URL, data=data, headers=HEADERS, method="POST")
+    # Use IP directly to avoid DNS timeout issues in some environments
+    ip = API_IP
     
-    with urlopen(request, timeout=15) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
-        
-    if "svcResL" in result and len(result["svcResL"]) > 0:
-        svc_res = result["svcResL"][0]
-        if svc_res.get("err") != "OK" and svc_res.get("err"):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(15)
+    sock.connect((ip, 443))
+    
+    context = ssl.create_default_context()
+    ssock = context.wrap_socket(sock, server_hostname=API_HOST)
+    
+    http_req = (
+        f"POST {API_PATH} HTTP/1.1\r\n"
+        f"Host: {API_HOST}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        f"Accept-Encoding: identity\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+        f"{payload}"
+    )
+    
+    ssock.send(http_req.encode())
+    
+    resp = b""
+    while True:
+        chunk = ssock.recv(4096)
+        if not chunk:
+            break
+        resp += chunk
+    ssock.close()
+    
+    # Parse response
+    txt = resp.decode("utf-8", errors="replace")
+    header_end = txt.find("\r\n\r\n")
+    if header_end == -1:
+        raise Exception("Invalid HTTP response")
+    
+    body = txt[header_end + 4:]
+    # Remove chunked transfer encoding markers
+    body = re.sub(r"^[0-9a-fA-F]+\r\n", "", body, flags=re.MULTILINE)
+    body = body.replace("\r\n", "")
+    
+    # Extract JSON object
+    start = body.find("{")
+    if start == -1:
+        raise Exception("No JSON in response")
+    
+    depth = 0
+    end = 0
+    for i, ch in enumerate(body[start:]):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if depth == 0 and i > 0:
+            end = start + i + 1
+            break
+    
+    data = json.loads(body[start:end])
+    
+    # Check for service errors
+    if "svcResL" in data and len(data["svcResL"]) > 0:
+        svc_res = data["svcResL"][0]
+        if svc_res.get("err") and svc_res.get("err") != "OK":
             raise Exception(f"API Error: {svc_res.get('errTxt', svc_res.get('err'))}")
         return svc_res.get("res", {})
+    
     return {}
+
 
 def search_location(query: str) -> list:
     """Search for stations/locations."""
-    req = {
-        "input": {"loc": {"name": f"{query}?", "type": "ALL"}, "maxLoc": 15, "field": "S"}
-    }
-    result = api_request("LocMatch", req)
-    
-    matches = result.get("match", {}).get("locL", [])
-    return matches
+    result = api_request("LocMatch", {
+        "input": {
+            "loc": {"name": f"{query}?", "type": "S"},
+            "maxLoc": 15,
+            "field": "S"
+        }
+    })
+    return result.get("match", {}).get("locL", [])
+
 
 def get_station_id(name: str) -> tuple:
-    """Get station info from name. Returns (extId, lid, name)."""
+    """Get station info from name. Returns (extId, name)."""
     stops = search_location(name)
     if stops:
-        stop = stops[0]
-        return (stop.get("extId"), stop.get("lid"), stop.get("name"))
-    return (None, None, None)
+        return (stops[0].get("extId"), stops[0].get("name"))
+    return (None, None)
+
 
 def get_departures(station: str, trains_only: bool = False, buses_only: bool = False,
-                   to_filter: str | None = None, time_str: str | None = None, 
+                   to_filter: str | None = None, time_str: str | None = None,
                    date_str: str | None = None) -> list:
     """Get departures from a station."""
-    ext_id, lid, station_name = get_station_id(station)
-    if not ext_id and not lid:
+    ext_id, station_name = get_station_id(station)
+    if not ext_id:
         print(f"Station not found: {station}", file=sys.stderr)
         return []
     
     now = datetime.now()
-    date = date_str or now.strftime("%Y%m%d")
-    time = (time_str.replace(":", "") if time_str else now.strftime("%H%M%S"))
-    if len(time) == 4:
-        time += "00"
+    date = date_str.replace("-", "") if date_str else now.strftime("%Y%m%d")
+    time = time_str.replace(":", "") + "00" if time_str else now.strftime("%H%M00")
     
-    # Filter products: trains (1+2+4+8+16) or buses (32) or all
-    products = 4095  # all
+    # Product filter: trains (1+2+4+8+16) or buses (32) or all (4095)
+    products = "4095"
     if trains_only:
-        products = 1 + 2 + 4 + 8 + 16 + 128  # ICE, IC, IR, RE, S, U
+        products = "31"  # 1+2+4+8+16
     elif buses_only:
-        products = 32  # Bus
+        products = "32"
     
-    req = {
-        "stbLoc": {"extId": ext_id} if ext_id else {"lid": lid},
+    result = api_request("StationBoard", {
+        "stbLoc": {"extId": ext_id},
         "type": "DEP",
-        "date": date.replace("-", ""),
+        "date": date,
         "time": time,
         "maxJny": 30,
-        "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": str(products)}]
-    }
+        "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": products}]
+    })
     
-    result = api_request("StationBoard", req)
-    
-    # Parse common data
     common = result.get("common", {})
-    prod_list = common.get("prodL", [])
-    loc_list = common.get("locL", [])
+    prods = common.get("prodL", [])
+    jnys = result.get("jnyL", [])
     
-    journeys = result.get("jnyL", [])
     departures = []
-    
-    for jny in journeys:
-        stb_stop = jny.get("stbStop", {})
+    for jny in jnys:
+        stb = jny.get("stbStop", {})
         prod_idx = jny.get("prodX", 0)
-        prod = prod_list[prod_idx] if prod_idx < len(prod_list) else {}
+        prod = prods[prod_idx] if prod_idx < len(prods) else {}
         
-        dep_time = stb_stop.get("dTimeS", "")[:4]  # HHMM
-        dep_time_rt = stb_stop.get("dTimeR", "")[:4] if stb_stop.get("dTimeR") else None
-        platform = stb_stop.get("dPlatfS") or stb_stop.get("dPlatfR")
+        dep_time = stb.get("dTimeS", "")[:4]
+        dep_rt = stb.get("dTimeR", "")[:4] if stb.get("dTimeR") else None
         
-        direction = jny.get("dirTxt", "")
-        product_name = prod.get("name", "")
-        product_cls = prod.get("cls", 0)
-        
-        # Format time
         time_fmt = f"{dep_time[:2]}:{dep_time[2:]}" if len(dep_time) >= 4 else dep_time
-        time_rt_fmt = f"{dep_time_rt[:2]}:{dep_time_rt[2:]}" if dep_time_rt and len(dep_time_rt) >= 4 else None
+        time_rt_fmt = f"{dep_rt[:2]}:{dep_rt[2:]}" if dep_rt and len(dep_rt) >= 4 else None
         
         departures.append({
             "time": time_fmt,
             "rtTime": time_rt_fmt,
-            "name": product_name,
-            "direction": direction,
-            "track": platform,
-            "type": product_cls,
-            "cancelled": stb_stop.get("dCncl", False)
+            "name": prod.get("name", "?"),
+            "direction": jny.get("dirTxt", ""),
+            "track": stb.get("dPlatfS") or stb.get("dPlatfR") or "",
+            "cancelled": stb.get("dCncl", False)
         })
     
     # Filter by destination
@@ -138,146 +182,127 @@ def get_departures(station: str, trains_only: bool = False, buses_only: bool = F
     
     return departures
 
+
 def get_arrivals(station: str, trains_only: bool = False, buses_only: bool = False,
                  from_filter: str | None = None, time_str: str | None = None,
                  date_str: str | None = None) -> list:
     """Get arrivals at a station."""
-    ext_id, lid, station_name = get_station_id(station)
-    if not ext_id and not lid:
+    ext_id, station_name = get_station_id(station)
+    if not ext_id:
         print(f"Station not found: {station}", file=sys.stderr)
         return []
     
     now = datetime.now()
-    date = date_str or now.strftime("%Y%m%d")
-    time = (time_str.replace(":", "") if time_str else now.strftime("%H%M%S"))
-    if len(time) == 4:
-        time += "00"
+    date = date_str.replace("-", "") if date_str else now.strftime("%Y%m%d")
+    time = time_str.replace(":", "") + "00" if time_str else now.strftime("%H%M00")
     
-    products = 4095
+    products = "4095"
     if trains_only:
-        products = 1 + 2 + 4 + 8 + 16 + 128
+        products = "31"
     elif buses_only:
-        products = 32
+        products = "32"
     
-    req = {
-        "stbLoc": {"extId": ext_id} if ext_id else {"lid": lid},
+    result = api_request("StationBoard", {
+        "stbLoc": {"extId": ext_id},
         "type": "ARR",
-        "date": date.replace("-", ""),
+        "date": date,
         "time": time,
         "maxJny": 30,
-        "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": str(products)}]
-    }
-    
-    result = api_request("StationBoard", req)
+        "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": products}]
+    })
     
     common = result.get("common", {})
-    prod_list = common.get("prodL", [])
+    prods = common.get("prodL", [])
+    jnys = result.get("jnyL", [])
     
-    journeys = result.get("jnyL", [])
     arrivals = []
-    
-    for jny in journeys:
-        stb_stop = jny.get("stbStop", {})
+    for jny in jnys:
+        stb = jny.get("stbStop", {})
         prod_idx = jny.get("prodX", 0)
-        prod = prod_list[prod_idx] if prod_idx < len(prod_list) else {}
+        prod = prods[prod_idx] if prod_idx < len(prods) else {}
         
-        arr_time = stb_stop.get("aTimeS", "")[:4]
-        arr_time_rt = stb_stop.get("aTimeR", "")[:4] if stb_stop.get("aTimeR") else None
-        platform = stb_stop.get("aPlatfS") or stb_stop.get("aPlatfR")
-        
-        direction = jny.get("dirTxt", "")
-        product_name = prod.get("name", "")
+        arr_time = stb.get("aTimeS", "")[:4]
+        arr_rt = stb.get("aTimeR", "")[:4] if stb.get("aTimeR") else None
         
         time_fmt = f"{arr_time[:2]}:{arr_time[2:]}" if len(arr_time) >= 4 else arr_time
-        time_rt_fmt = f"{arr_time_rt[:2]}:{arr_time_rt[2:]}" if arr_time_rt and len(arr_time_rt) >= 4 else None
+        time_rt_fmt = f"{arr_rt[:2]}:{arr_rt[2:]}" if arr_rt and len(arr_rt) >= 4 else None
         
         arrivals.append({
             "time": time_fmt,
             "rtTime": time_rt_fmt,
-            "name": product_name,
-            "origin": direction,
-            "track": platform,
-            "cancelled": stb_stop.get("aCncl", False)
+            "name": prod.get("name", "?"),
+            "origin": jny.get("dirTxt", ""),
+            "track": stb.get("aPlatfS") or stb.get("aPlatfR") or "",
+            "cancelled": stb.get("aCncl", False)
         })
     
+    # Filter by origin
     if from_filter:
         from_lower = from_filter.lower()
         arrivals = [a for a in arrivals if from_lower in a.get("origin", "").lower()]
     
     return arrivals
 
-def plan_trip(origin: str, destination: str, time_str: str | None = None, 
+
+def plan_trip(origin: str, destination: str, time_str: str | None = None,
               date_str: str | None = None) -> list:
     """Plan a trip between two stations."""
-    orig_ext, orig_lid, orig_name = get_station_id(origin)
-    dest_ext, dest_lid, dest_name = get_station_id(destination)
+    orig_id, orig_name = get_station_id(origin)
+    dest_id, dest_name = get_station_id(destination)
     
-    if not orig_ext and not orig_lid:
+    if not orig_id:
         print(f"Origin not found: {origin}", file=sys.stderr)
         return []
-    if not dest_ext and not dest_lid:
+    if not dest_id:
         print(f"Destination not found: {destination}", file=sys.stderr)
         return []
     
     now = datetime.now()
-    date = date_str or now.strftime("%Y%m%d")
-    time = (time_str.replace(":", "") if time_str else now.strftime("%H%M%S"))
-    if len(time) == 4:
-        time += "00"
+    date = date_str.replace("-", "") if date_str else now.strftime("%Y%m%d")
+    time = time_str.replace(":", "") + "00" if time_str else now.strftime("%H%M00")
     
-    req = {
-        "depLocL": [{"extId": orig_ext} if orig_ext else {"lid": orig_lid}],
-        "arrLocL": [{"extId": dest_ext} if dest_ext else {"lid": dest_lid}],
-        "outDate": date.replace("-", ""),
+    result = api_request("TripSearch", {
+        "depLocL": [{"extId": orig_id}],
+        "arrLocL": [{"extId": dest_id}],
+        "outDate": date,
         "outTime": time,
         "numF": 5,
         "getPasslist": True,
-        "getPolyline": False,
         "jnyFltrL": [{"type": "PROD", "mode": "INC", "value": "4095"}]
-    }
-    
-    result = api_request("TripSearch", req)
+    })
     
     common = result.get("common", {})
-    prod_list = common.get("prodL", [])
-    loc_list = common.get("locL", [])
+    prods = common.get("prodL", [])
+    locs = common.get("locL", [])
+    cons = result.get("outConL", [])
     
-    out_con_list = result.get("outConL", [])
     trips = []
-    
-    for con in out_con_list:
-        sec_list = con.get("secL", [])
+    for con in cons:
         legs = []
-        
-        for sec in sec_list:
-            sec_type = sec.get("type", "")
+        for sec in con.get("secL", []):
             dep = sec.get("dep", {})
             arr = sec.get("arr", {})
-            
-            dep_loc_idx = dep.get("locX", 0)
-            arr_loc_idx = arr.get("locX", 0)
-            
-            dep_loc = loc_list[dep_loc_idx] if dep_loc_idx < len(loc_list) else {}
-            arr_loc = loc_list[arr_loc_idx] if arr_loc_idx < len(loc_list) else {}
+            dep_loc = locs[dep.get("locX", 0)] if dep.get("locX", 0) < len(locs) else {}
+            arr_loc = locs[arr.get("locX", 0)] if arr.get("locX", 0) < len(locs) else {}
             
             leg = {
-                "type": sec_type,
+                "type": sec.get("type", ""),
                 "Origin": {"name": dep_loc.get("name", "?"), "time": dep.get("dTimeS", "")[:4]},
-                "Destination": {"name": arr_loc.get("name", "?"), "time": arr.get("aTimeS", "")[:4]},
+                "Destination": {"name": arr_loc.get("name", "?"), "time": arr.get("aTimeS", "")[:4]}
             }
             
-            if sec_type == "JNY":
+            if sec.get("type") == "JNY":
                 jny = sec.get("jny", {})
                 prod_idx = jny.get("prodX", 0)
-                prod = prod_list[prod_idx] if prod_idx < len(prod_list) else {}
+                prod = prods[prod_idx] if prod_idx < len(prods) else {}
                 leg["name"] = prod.get("name", "?")
                 leg["direction"] = jny.get("dirTxt", "")
             
             legs.append(leg)
-        
         trips.append({"Leg": legs})
     
     return trips
+
 
 def format_departure(dep: dict) -> str:
     """Format a departure for display."""
@@ -288,13 +313,12 @@ def format_departure(dep: dict) -> str:
     track = dep.get("track", "")
     cancelled = dep.get("cancelled", False)
     
-    delay = ""
-    if rt_time and rt_time != time:
-        delay = f" → {rt_time}"
-    
+    delay = f" → {rt_time}" if rt_time and rt_time != time else ""
     track_str = f" [Spor {track}]" if track else ""
     cancel_str = " ❌ AFLYST" if cancelled else ""
+    
     return f"{time}{delay} | {name} → {direction}{track_str}{cancel_str}"
+
 
 def format_arrival(arr: dict) -> str:
     """Format an arrival for display."""
@@ -305,20 +329,16 @@ def format_arrival(arr: dict) -> str:
     track = arr.get("track", "")
     cancelled = arr.get("cancelled", False)
     
-    delay = ""
-    if rt_time and rt_time != time:
-        delay = f" → {rt_time}"
-    
+    delay = f" → {rt_time}" if rt_time and rt_time != time else ""
     track_str = f" [Spor {track}]" if track else ""
     cancel_str = " ❌ AFLYST" if cancelled else ""
+    
     return f"{time}{delay} | {name} fra {origin}{track_str}{cancel_str}"
+
 
 def format_trip(trip: dict) -> str:
     """Format a trip for display."""
     legs = trip.get("Leg", [])
-    if isinstance(legs, dict):
-        legs = [legs]
-    
     if not legs:
         return "No legs found"
     
@@ -330,47 +350,43 @@ def format_trip(trip: dict) -> str:
     dest = last_leg.get("Destination", {}).get("name", "?")
     dest_time = last_leg.get("Destination", {}).get("time", "")
     
-    # Format times
-    origin_time_fmt = f"{origin_time[:2]}:{origin_time[2:]}" if len(origin_time) >= 4 else origin_time
-    dest_time_fmt = f"{dest_time[:2]}:{dest_time[2:]}" if len(dest_time) >= 4 else dest_time
+    origin_fmt = f"{origin_time[:2]}:{origin_time[2:]}" if len(origin_time) >= 4 else origin_time
+    dest_fmt = f"{dest_time[:2]}:{dest_time[2:]}" if len(dest_time) >= 4 else dest_time
     
     changes = sum(1 for leg in legs if leg.get("type") == "JNY") - 1
-    if changes < 0:
-        changes = 0
+    changes = max(0, changes)
     
-    lines = []
-    lines.append(f"🚂 {origin_time_fmt} {origin} → {dest_time_fmt} {dest}")
-    lines.append(f"   {changes} skift")
+    lines = [f"🚂 {origin_fmt} {origin} → {dest_fmt} {dest}", f"   {changes} skift"]
     
     for leg in legs:
         leg_type = leg.get("type", "")
-        leg_name = leg.get("name", "")
         leg_origin = leg.get("Origin", {}).get("name", "?")
         leg_origin_time = leg.get("Origin", {}).get("time", "")
         leg_dest = leg.get("Destination", {}).get("name", "?")
         leg_dest_time = leg.get("Destination", {}).get("time", "")
         
-        # Format times
         lot = f"{leg_origin_time[:2]}:{leg_origin_time[2:]}" if len(leg_origin_time) >= 4 else leg_origin_time
         ldt = f"{leg_dest_time[:2]}:{leg_dest_time[2:]}" if len(leg_dest_time) >= 4 else leg_dest_time
         
         if leg_type == "WALK":
             lines.append(f"   🚶 Gå til {leg_dest}")
         elif leg_type == "JNY":
+            leg_name = leg.get("name", "?")
             lines.append(f"   • {lot} {leg_name}: {leg_origin} → {ldt} {leg_dest}")
     
     return "\n".join(lines)
+
 
 def main():
     parser = argparse.ArgumentParser(description="Rejseplanen CLI - Danish public transport")
     subparsers = parser.add_subparsers(dest="command", help="Command")
     
-    # Search command
+    # Search
     search_p = subparsers.add_parser("search", help="Search for stations")
     search_p.add_argument("query", help="Station name to search")
     search_p.add_argument("--json", action="store_true", help="JSON output")
     
-    # Departures command
+    # Departures
     dep_p = subparsers.add_parser("departures", help="Get departures from station")
     dep_p.add_argument("station", help="Station name")
     dep_p.add_argument("--trains", action="store_true", help="Trains only")
@@ -380,7 +396,7 @@ def main():
     dep_p.add_argument("--date", help="Date (YYYY-MM-DD)")
     dep_p.add_argument("--json", action="store_true", help="JSON output")
     
-    # Arrivals command
+    # Arrivals
     arr_p = subparsers.add_parser("arrivals", help="Get arrivals at station")
     arr_p.add_argument("station", help="Station name")
     arr_p.add_argument("--trains", action="store_true", help="Trains only")
@@ -390,7 +406,7 @@ def main():
     arr_p.add_argument("--date", help="Date (YYYY-MM-DD)")
     arr_p.add_argument("--json", action="store_true", help="JSON output")
     
-    # Trip command
+    # Trip
     trip_p = subparsers.add_parser("trip", help="Plan a trip")
     trip_p.add_argument("origin", help="Origin station")
     trip_p.add_argument("destination", help="Destination station")
@@ -414,12 +430,10 @@ def main():
                     print("No stations found")
                 else:
                     for stop in results[:10]:
-                        ext_id = stop.get("extId", "")
-                        name = stop.get("name", "")
-                        print(f"• {name} (ID: {ext_id})")
+                        print(f"• {stop.get('name')} (ID: {stop.get('extId')})")
         
         elif args.command == "departures":
-            deps = get_departures(args.station, args.trains, args.buses, 
+            deps = get_departures(args.station, args.trains, args.buses,
                                   args.to_filter, args.time, args.date)
             if args.json:
                 print(json.dumps(deps, indent=2, ensure_ascii=False))
@@ -461,6 +475,7 @@ def main():
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
